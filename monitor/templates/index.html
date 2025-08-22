@@ -1,0 +1,148 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Process Monitor</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <style>
+    body { font-family: system-ui, Arial, sans-serif; margin: 16px; }
+    .topbar { display:flex; gap:8px; align-items:center; flex-wrap: wrap; }
+    .pill { padding:6px 10px; border:1px solid #ddd; border-radius:999px; }
+    .tree { margin-top:12px; }
+    details { margin-left: 16px; }
+    .proc { padding:4px 0; }
+    .muted { color:#666; font-size:12px; margin-left:6px; }
+    button { padding:6px 10px; border-radius:8px; border:1px solid #ccc; background:#f7f7f7; cursor:pointer; }
+    button:hover { background:#eee; }
+    select { padding:6px 8px; border-radius:8px; border:1px solid #ccc; }
+  </style>
+</head>
+<body>
+  <h2>Process Monitor</h2>
+
+  <div class="topbar">
+    <div>
+      <label for="hostSelect">Hostname: </label>
+      <select id="hostSelect"></select>
+    </div>
+    <button id="refreshBtn">Refresh</button>
+    <span class="pill" id="stamp">Last update: —</span>
+  </div>
+
+  <div id="tree" class="tree"></div>
+
+<script>
+async function getHosts() {
+  const res = await fetch('/api/hosts');
+  if (!res.ok) return [];
+  return res.json();
+}
+
+async function getLatest(hostname) {
+  const url = hostname ? `/api/latest?hostname=${encodeURIComponent(hostname)}` : '/api/latest';
+  const res = await fetch(url);
+  if (!res.ok) throw new Error('No data');
+  return res.json();
+}
+
+function groupByPPID(processes) {
+  const byPid = new Map();
+  processes.forEach(p => byPid.set(p.pid, p));
+  const children = new Map();
+  processes.forEach(p => {
+    const key = (p.ppid === null || p.ppid === undefined) ? 0 : p.ppid;
+    if (!children.has(key)) children.set(key, []);
+    children.get(key).push(p);
+  });
+  return { byPid, children };
+}
+
+function renderTree(container, processes) {
+  container.innerHTML = '';
+  const { children } = groupByPPID(processes);
+  const roots = children.get(0) || []; // processes with no parent
+
+  function nodeLabel(p) {
+    const memMb = p.memory_rss ? (p.memory_rss/1024/1024).toFixed(1)+' MB' : '—';
+    const cpu = (p.cpu_percent ?? 0).toFixed(1) + '%';
+    return `${p.name} (PID ${p.pid}) <span class="muted">CPU ${cpu} · RAM ${memMb}</span>`;
+  }
+
+  // visited set to prevent infinite recursion
+  const visited = new Set();
+
+  function buildBranch(list, parentEl) {
+    list.sort((a,b) => (b.cpu_percent||0) - (a.cpu_percent||0));
+    list.forEach(p => {
+      if (visited.has(p.pid)) {
+        const div = document.createElement('div');
+        div.className = 'proc';
+        div.innerHTML = `${p.name} (PID ${p.pid}) <span class="muted">[loop detected]</span>`;
+        parentEl.appendChild(div);
+        return;
+      }
+      visited.add(p.pid);
+
+      const kids = (children.get(p.pid) || []);
+      if (kids.length) {
+        const d = document.createElement('details');
+        const s = document.createElement('summary');
+        s.innerHTML = nodeLabel(p);
+        d.appendChild(s);
+        parentEl.appendChild(d);
+        buildBranch(kids, d);
+      } else {
+        const div = document.createElement('div');
+        div.className = 'proc';
+        div.innerHTML = nodeLabel(p);
+        parentEl.appendChild(div);
+      }
+    });
+  }
+
+  const rootContainer = document.createElement('div');
+  buildBranch(roots, rootContainer);
+  container.appendChild(rootContainer);
+}
+
+async function init() {
+  const hostSel = document.getElementById('hostSelect');
+  const tree = document.getElementById('tree');
+  const stamp = document.getElementById('stamp');
+
+  const hosts = await getHosts();
+  hostSel.innerHTML = '';
+  hosts.forEach(h => {
+    const opt = document.createElement('option');
+    opt.value = h.hostname;
+    opt.textContent = `${h.hostname}`;
+    hostSel.appendChild(opt);
+  });
+  if (hosts.length === 0) {
+    tree.textContent = 'No data yet. Run the agent on a machine to upload a snapshot.';
+    return;
+  }
+
+  async function load() {
+    const host = hostSel.value;
+    try {
+      const data = await getLatest(host);
+      stamp.textContent = `Last update: ${new Date(data.created_at).toLocaleString()} · Host: ${data.hostname}`;
+      renderTree(tree, data.processes);
+    } catch (e) {
+      tree.textContent = 'Error loading data: ' + e.message;
+    }
+  }
+
+  document.getElementById('refreshBtn').onclick = load;
+  hostSel.onchange = load;
+
+  await load();
+}
+
+init().catch(e => {
+  document.getElementById('tree').textContent = 'Error loading data: ' + e.message;
+});
+</script>
+</body>
+</html>
